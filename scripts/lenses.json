@@ -1,0 +1,15 @@
+{
+ "_about": "Measured lens shapes, by camera model. Each lens is fx, fy, cx, cy, k1..k4 of a fisheye (r = f*theta*(1 + k1 theta^2 + k2 theta^4 + k3 theta^6 + k4 theta^8)) for a frame `width` pixels across; it is rescaled for other recording sizes. lens1_from_lens0 says how the back lens sits relative to the front one: a rotation matrix and the back lens's position in metres. Cameras not listed here are cut with an ideal fisheye and solved without the rig lock.",
+ "Insta360 X6": {
+  "width": 1920,
+  "lens": [
+   [526.1335431, 526.6701824, 958.9994024, 962.4405861, 0.0793315090, -0.0206723420, 0.0000330289, 0.0000115504],
+   [526.7945970, 527.2480529, 957.6612092, 962.1014070, 0.0773374193, -0.0208951816, 0.0006418938, -0.0001417823]
+  ],
+  "lens1_from_lens0": {
+   "rotation": [[-0.9999890012, -0.0042355228, 0.0020144002], [-0.0042365115, 0.9999909075, -0.0004868025], [-0.0020123201, -0.0004953312, -0.9999978526]],
+   "centre_m": [0.0000543, 0.0004138, -0.0295640]
+  },
+  "note": "Measured 2026-12-26 from one indoor clip of one camera (firmware v1.1.7, 1920x1920 per lens). The lens spacing is the value that made a room of known width come out the right size (0.921 x the 32.1 mm the solve preferred), so scenes come out close to real metres; checked against one wall-to-wall dimension only."
+ }
+}

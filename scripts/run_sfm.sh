@@ -7,7 +7,10 @@
 # Settings that matter:
 #   - the camera is known exactly (synthetic views), so it is given to COLMAP
 #     and held fixed
-#   - incremental mapper with relaxed thresholds, no rig constraint
+#   - incremental mapper with relaxed thresholds
+#   - rig lock: when the camera's lens shape is known (scripts/lenses.json),
+#     the views cut from one moment are solved as one rigid unit. Fewer
+#     unknowns, no ghosting, several times faster. RIG=0 turns it off.
 #   - if the scene has masks/ (the camera holder), those pixels are skipped
 #   - with an NVIDIA card (CUDA build of COLMAP): every image is matched
 #     against every other, the most thorough option
@@ -77,16 +80,31 @@ if [ -d masks ] && [ -n "$(ls masks 2>/dev/null | head -1)" ]; then
 fi
 
 rm -f database.db database.db-shm database.db-wal
-rm -rf sparse
+rm -rf sparse rigimg rigmask rig.json
+
+# Rig lock: same pictures, arranged one folder per view direction.
+IMG=images; CAMS="--ImageReader.single_camera 1"; RIGMAP=""; USE_RIG=0
+if [ "${RIG:-1}" != 0 ] && colmap_has mapper Mapper.ba_refine_sensor_from_rig \
+   && run_py "$(dirname "$0")/rig.py" prepare .; then
+  USE_RIG=1; IMG=rigimg
+  CAMS="--ImageReader.single_camera_per_folder 1"
+  RIGMAP="--Mapper.ba_refine_sensor_from_rig 0"
+  [ -n "$MASK" ] && MASK="--ImageReader.mask_path rigmask"
+fi
 
 stamp "finding features"
 "$COLMAP" feature_extractor \
   --database_path database.db \
-  --image_path images \
+  --image_path "$IMG" \
   --ImageReader.camera_model PINHOLE \
-  --ImageReader.single_camera 1 $CAM $MASK \
+  $CAMS $CAM $MASK \
   --SiftExtraction.max_num_features "$FEATURES" \
   $FE_GPU 2>&1 | awk '/ERROR|WARN|Elapsed/ { print; fflush() }' 
+
+if [ "$USE_RIG" = 1 ]; then
+  "$COLMAP" rig_configurator --database_path database.db --rig_config_path rig.json 2>&1 \
+    | awk '/ERROR|WARN/ { print; fflush() }'
+fi
 
 # Keep the log readable: one progress line in every 25, plus anything alarming.
 quiet() { awk '/ERROR|WARN|Elapsed/ { print; fflush(); next }
@@ -98,7 +116,7 @@ if [ "$MATCHER" = "exhaustive" ]; then
 else
   # Nearest in time: the rest of this frame's views and the next two frames.
   "$COLMAP" sequential_matcher --database_path database.db $FM_GPU \
-      --SequentialMatching.overlap $(( VPF * 3 )) \
+      --SequentialMatching.overlap $( [ "$USE_RIG" = 1 ] && echo 3 || echo $(( VPF * 3 )) ) \
       --SequentialMatching.quadratic_overlap 0 2>&1 | quiet
   # Most similar anywhere: finds overlapping views the time order misses,
   # joins loops, and connects separate clips.
@@ -114,14 +132,19 @@ stamp "solving camera positions"
 mkdir -p sparse
 "$COLMAP" mapper \
   --database_path database.db \
-  --image_path images \
+  --image_path "$IMG" \
   --output_path sparse \
   --Mapper.init_min_tri_angle 4 \
   --Mapper.tri_min_angle 0.75 \
   --Mapper.abs_pose_min_num_inliers 15 \
-  --Mapper.min_num_matches 10 $FIXCAM 2>&1 \
+  --Mapper.min_num_matches 10 $FIXCAM $RIGMAP 2>&1 \
   | awk '/Registering image #/ { n++; if (n % 50 == 0) { print "    ... " n " images placed"; fflush() } next }
          /Elapsed|ERROR/ { print; fflush() }' 
+
+if [ "$USE_RIG" = 1 ]; then      # back to the ordinary picture names
+  for d in sparse/*/; do [ -f "$d/images.bin" ] && run_py "$(dirname "$0")/rig.py" flatten "$d"; done
+  rm -rf rigimg rigmask
+fi
 
 stamp "result"
 best=""; bestn=-1

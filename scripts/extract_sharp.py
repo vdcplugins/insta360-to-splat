@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.9"
-# dependencies = ["numpy"]
+# dependencies = ["numpy", "opencv-python-headless"]
 # ///
 """
 Step 1 of 3: turn Insta360 360-degree video into sharp, seam-free still images.
@@ -13,9 +13,10 @@ What it does, per video:
                blur is thrown away and the frame count stays manageable.
   3. project - cut each kept frame into ordinary "flat" perspective views,
                taken from ONE lens at a time. Nothing ever crosses the line
-               where the two lenses meet, so there is no stitching seam. No view
-               points straight down, so the person holding the stick is not in
-               the pictures.
+               where the two lenses meet, so there is no stitching seam.
+               If the camera is one whose lens shape has been measured
+               (scripts/lenses.json), the views are cut with that shape;
+               otherwise with an ideal fisheye, which is close but not exact.
 
 Input formats (detected automatically, override with --layout):
   dual      one .insv holding two video streams, one per lens   (tested)
@@ -244,6 +245,101 @@ def select_frames(scores, window, min_frac):
     return keep, dropped
 
 
+def camera_name(path, known):
+    """Which known camera made this file? Insta360 files end with a block of
+    settings that includes the model name."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - (1 << 20)))
+            tail = f.read()
+    except OSError:
+        return None
+    for name in sorted(known, key=len, reverse=True):
+        if name.encode() in tail:
+            return name
+    return None
+
+
+def view_rotation(yaw, pitch):
+    """Lens-frame ray -> view-frame ray (x right, y down, z forward).
+    Must stay identical to the one in rig.py."""
+    y, p = np.radians(-yaw), np.radians(-pitch)
+    ry = np.array([[np.cos(y), 0, np.sin(y)], [0, 1, 0], [-np.sin(y), 0, np.cos(y)]])
+    rx = np.array([[1, 0, 0], [0, np.cos(p), -np.sin(p)], [0, np.sin(p), np.cos(p)]])
+    return rx @ ry
+
+
+def lens_maps(views, lens, src_w, hfov, size):
+    """For each view, where in the fisheye frame every output pixel comes from."""
+    k = src_w / float(lens["width"])
+    f = (size / 2.0) / np.tan(np.radians(hfov / 2.0))
+    c = (size - 1) / 2.0
+    ys, xs = np.mgrid[0:size, 0:size]
+    ray = np.stack([(xs - c) / f, (ys - c) / f, np.ones_like(xs, float)], -1).reshape(-1, 3)
+    maps = []
+    for li, P in enumerate(lens["lens"]):
+        fx, fy, cx, cy = [v * k for v in P[:4]]
+        k1, k2, k3, k4 = P[4:]
+        for yaw, pitch in views:
+            X = ray @ view_rotation(yaw, pitch)          # = R^T applied to each ray
+            r = np.hypot(X[:, 0], X[:, 1])
+            th = np.arctan2(r, X[:, 2])
+            t2 = th * th
+            thd = th * (1 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))))
+            sc = np.where(r > 1e-12, thd / np.maximum(r, 1e-12), 1.0)
+            mx = (fx * X[:, 0] * sc + cx - 0.5).reshape(size, size).astype(np.float32)
+            my = (fy * X[:, 1] * sc + cy - 0.5).reshape(size, size).astype(np.float32)
+            maps.append((mx, my))
+    return maps
+
+
+def cut_with_lens(inputs, layout, keep, fps, start, images_dir, prefix, lens,
+                  views, hfov, size, chunk=20):
+    """Cut the kept frames into views using a measured lens shape.
+
+    ffmpeg hands over each kept frame of each lens untouched; the views are
+    then cut here, so the measured lens shape can be used exactly.
+    """
+    import cv2
+    sources, prefix_chains = lens_sources(layout)
+    nv = len(views)
+    maps = None
+    keep = sorted(keep)
+    for c0 in range(0, len(keep), chunk):
+        grp = keep[c0:c0 + chunk]
+        k0 = grp[0]
+        seek = start + max(0.0, (k0 - 0.5) / fps)
+        span = (grp[-1] - k0 + 2) / fps
+        sel = "+".join(f"eq(n\\,{k - k0})" for k in grp)
+        parts, tail = list(prefix_chains), []
+        for li, src in enumerate(sources):
+            parts.append(f"{src}select='{sel}'[r{li}]")
+            tail += ["-map", f"[r{li}]", "-fps_mode", "passthrough",
+                     os.path.join(images_dir, f"_raw_l{li}_%04d.png")]
+        cmd = [FFMPEG, "-y", "-v", "error"]
+        for path in inputs:
+            if seek > 0:
+                cmd += ["-ss", f"{seek:.4f}"]
+            cmd += ["-t", f"{span:.4f}", "-i", path]
+        subprocess.run(cmd + ["-filter_complex", ";".join(parts)] + tail, check=True)
+        for li in range(len(sources)):
+            raws = sorted(glob.glob(os.path.join(images_dir, f"_raw_l{li}_*.png")))
+            for fi, rp in enumerate(raws):
+                raw = cv2.imread(rp)
+                if maps is None:
+                    maps = lens_maps(views, lens, raw.shape[1], hfov, size)
+                for i in range(nv):
+                    slot = li * nv + i
+                    mx, my = maps[slot]
+                    out = cv2.remap(raw, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT)
+                    cv2.imwrite(os.path.join(images_dir, f"{prefix}_f{c0 + fi + 1:05d}_s{slot:02d}.jpg"),
+                                out, [cv2.IMWRITE_JPEG_QUALITY, 96])
+                os.remove(rp)
+        print(f"    ... {min(c0 + chunk, len(keep))}/{len(keep)} frames cut into views", flush=True)
+    return len(sources) * nv
+
+
 def lens_sources(layout):
     """Filtergraph pieces that yield one labelled stream per lens.
 
@@ -264,7 +360,8 @@ def lens_sources(layout):
 
 
 def extract_clip(inputs, layout, keep, fps, start, images_dir, prefix,
-                 ih_fov, hfov, size, quality, low=True, scene="interior", chunk=50):
+                 ih_fov, hfov, size, quality, low=True, scene="interior", chunk=50,
+                 lens=None):
     """Reproject the kept frames of one clip into flat views.
 
     ffmpeg's expression parser gives up above ~100 select terms, so the kept
@@ -275,6 +372,9 @@ def extract_clip(inputs, layout, keep, fps, start, images_dir, prefix,
         views, proj = EQUIRECT_VIEWS, "v360=e:flat"
     else:
         views = lens_views(hfov, low, scene)
+        if lens:
+            return cut_with_lens(inputs, layout, keep, fps, start, images_dir,
+                                 prefix, lens, views, hfov, size)
         proj = f"v360=fisheye:flat:ih_fov={ih_fov}:iv_fov={ih_fov}"
     sources, prefix_chains = lens_sources(layout)
     nv = len(views)
@@ -352,6 +452,9 @@ def main():
     ap.add_argument("--no-low-views", action="store_true",
                     help="leave out the two downward-angled views per lens (use "
                          "when the person holding the camera shows up in them)")
+    ap.add_argument("--ideal-lens", action="store_true",
+                    help="ignore the measured lens shape for this camera and cut "
+                         "views with an ideal fisheye (also turns off the rig lock)")
     ap.add_argument("--score-only", action="store_true",
                     help="report sharpness and frame counts, write no images")
     args = ap.parse_args()
@@ -377,6 +480,9 @@ def main():
     videos.sort(key=os.path.basename)
 
     os.makedirs(args.out, exist_ok=True)
+    table = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lenses.json")
+    lenses = {k: v for k, v in json.load(open(table)).items() if not k.startswith("_")} \
+        if os.path.exists(table) else {}
     clips = []
     for ci, v in enumerate(videos, start=1):
         layout, inputs = (detect_layout(v) if args.layout == "auto"
@@ -391,7 +497,19 @@ def main():
         print(f"[score] {len(scores)} frames, {len(scores) / fps:.0f} s | sharpness "
               f"p5={pct[0]:.0f} median={pct[1]:.0f} p95={pct[2]:.0f}")
         clips.append({"video": v, "layout": layout, "inputs": inputs, "fps": fps,
-                      "scores": scores, "prefix": f"v{ci:02d}"})
+                      "scores": scores, "prefix": f"v{ci:02d}",
+                      "camera": None if layout == "equirect" else camera_name(v, lenses)})
+
+    # The measured lens shape is used only if every clip is from a camera we
+    # have one for (and the same one), so all pictures share one geometry.
+    cams = {c["camera"] for c in clips}
+    lens_name = cams.pop() if len(cams) == 1 and not args.ideal_lens else None
+    lens = lenses.get(lens_name) if lens_name else None
+    if lens:
+        print(f"[lens] {lens_name}: using its measured lens shape")
+    else:
+        lens_name = None
+        print("[lens] no measured lens shape for this camera; using an ideal fisheye")
 
     # One frame per `window` source frames; widen the window to respect --max-frames.
     def run_select(scale):
@@ -433,7 +551,7 @@ def main():
         slots = [[y, p, lens] for lens in (0, 1) for (y, p) in ring]
     summary = {
         "frames": total, "views_per_frame": views_per_frame, "slots": slots,
-        "hfov": args.hfov, "size": args.size,
+        "hfov": args.hfov, "size": args.size, "lens_model": lens_name,
         "clips": [{"video": os.path.basename(c["video"]), "layout": c["layout"],
                    "fps": c["fps"], "source_frames": len(c["scores"]),
                    "window": c["window"], "kept": len(c["keep"]),
@@ -451,7 +569,8 @@ def main():
         print(f"[cut] {os.path.basename(c['video'])} ...", flush=True)
         extract_clip(c["inputs"], c["layout"], c["keep"], c["fps"], args.start,
                      images_dir, c["prefix"], args.ih_fov, args.hfov, args.size,
-                     args.quality, low=not args.no_low_views, scene=args.scene)
+                     args.quality, low=not args.no_low_views, scene=args.scene,
+                     lens=lens)
     n = len(glob.glob(os.path.join(images_dir, "*.jpg")))
     summary["images"] = n
     summary["exclude_cone"] = args.exclude_cone

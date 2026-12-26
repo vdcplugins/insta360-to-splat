@@ -84,9 +84,8 @@ six around the horizon and six angled up. These carry the stitch seam, so raw
 
 - **Global mapper (GLOMAP).** On an indoor walk it placed 39 of 360 images
   where the incremental mapper placed most of them from the same matches.
-- **Rig constraint** (telling COLMAP the 16 views of a frame are rigidly
-  attached), tried on pictures cut with the ideal fisheye model. See "Known
-  limits" below: it works once the lens shape is corrected.
+- **Rig constraint with the ideal fisheye model.** It only works once the
+  lens shape is right; see "Known limits" below.
 - **Stitching first** (cubemap or panorama tiles). Works, but bakes in the
   seam.
 
@@ -100,12 +99,21 @@ every 5,000 steps into `output/`, and the last one is copied to
 
 ## Known limits, and what is coming
 
-- **The lens model is approximate.** Views are cut assuming an ideal fisheye.
-  On an Insta360 X6 the real lens differs enough to put features about 20 px
-  off. Measuring the lens from the clip and locking the 16 views of each
-  moment into one rig cut the error from 2.3 px to 0.6 px, removed ghosting,
-  and shortened the camera solve from 48 minutes to 7. That was done by hand
-  and is not in these scripts yet.
+- **Lens shape and rig lock.** For cameras listed in `scripts/lenses.json`
+  (so far: Insta360 X6, measured from one clip of one camera), views are cut
+  with the measured lens shape and the 16 views of each moment are solved as
+  one rigid unit (`scripts/rig.py`). Done by hand on a test clip this cut the
+  error from 2.3 px to 0.6 px, removed ghosting, placed every picture, and
+  shortened the camera solve from 48 minutes to 7. The lens spacing in that
+  file is set so scenes come out close to real metres (checked against one
+  wall-to-wall dimension). **The wired-in version has not been run end to
+  end yet**, and not at all on the CPU matching path. If it misbehaves,
+  `RIG=0 ./make-splat.sh --redo ...` turns the lock off, and
+  `extract_sharp.py --ideal-lens` goes back to the old cut. Other cameras use
+  an ideal fisheye and no lock, as before.
+- **Real size.** `scripts/scale_splat.py in.ply out.ply --model <length in
+  the splat> --real <true length>` resizes a finished splat from one known
+  measurement.
 - **Resolution.** A clip shot in 4K gives each view only about 850 px of real
   detail. Shoot in the camera's highest mode.
 
