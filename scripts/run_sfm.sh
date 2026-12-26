@@ -22,6 +22,7 @@
 #   SPLAT_GPU=auto|1|0                    use the GPU for features and matching
 #   MATCHER=exhaustive|retrieval          matching strategy
 #   FEATURES=8192                         SIFT features per image
+#   KEEP_FEATURES=1                       resume: reuse features already found
 #   SIMILAR=40                            similar images searched per image
 set -e
 set -o pipefail
@@ -79,13 +80,20 @@ if [ -d masks ] && [ -n "$(ls masks 2>/dev/null | head -1)" ]; then
   echo "masks: $(ls masks | wc -l | tr -d ' ') images have hidden areas"
 fi
 
-rm -f database.db database.db-shm database.db-wal
+# COLMAP's default CPU matcher crashes with some faiss versions (seen with
+# COLMAP 4.2.1 + faiss 1.16.1 from Homebrew). Brute force does not use faiss.
+if [ "$GPU" = 0 ] && colmap_has exhaustive_matcher SiftMatching.cpu_brute_force_matcher; then
+  FM_GPU="$FM_GPU --SiftMatching.cpu_brute_force_matcher 1"
+fi
+
+# KEEP_FEATURES=1 reuses features already in the database after a failed run.
+[ "${KEEP_FEATURES:-0}" = 1 ] || rm -f database.db database.db-shm database.db-wal
 rm -rf sparse rigimg rigmask rig.json
 
 # Rig lock: same pictures, arranged one folder per view direction.
 IMG=images; CAMS="--ImageReader.single_camera 1"; RIGMAP=""; USE_RIG=0
 if [ "${RIG:-1}" != 0 ] && colmap_has mapper Mapper.ba_refine_sensor_from_rig \
-   && run_py "$(dirname "$0")/rig.py" prepare .; then
+   && run_py "$REPO/scripts/rig.py" prepare .; then
   USE_RIG=1; IMG=rigimg
   CAMS="--ImageReader.single_camera_per_folder 1"
   RIGMAP="--Mapper.ba_refine_sensor_from_rig 0"
@@ -107,7 +115,7 @@ if [ "$USE_RIG" = 1 ]; then
 fi
 
 # Keep the log readable: one progress line in every 25, plus anything alarming.
-quiet() { awk '/ERROR|WARN|Elapsed/ { print; fflush(); next }
+quiet() { awk '/ERROR|WARN|Elapsed|terminating|Check failed/ { print; fflush(); next }
                /Processing image|Matching block|Indexing image|Processing block/ { n++; if (n % 5 == 0) { print "    ... " $0; fflush() } }'; }
 
 stamp "matching images ($MATCHER)"
@@ -142,7 +150,7 @@ mkdir -p sparse
          /Elapsed|ERROR/ { print; fflush() }' 
 
 if [ "$USE_RIG" = 1 ]; then      # back to the ordinary picture names
-  for d in sparse/*/; do [ -f "$d/images.bin" ] && run_py "$(dirname "$0")/rig.py" flatten "$d"; done
+  for d in sparse/*/; do [ -f "$d/images.bin" ] && run_py "$REPO/scripts/rig.py" flatten "$d"; done
   rm -rf rigimg rigmask
 fi
 
