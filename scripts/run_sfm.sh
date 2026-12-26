@@ -15,6 +15,7 @@
 #   MATCHER=pairs|exhaustive|sequential   matching strategy (default pairs)
 #   FEATURES=8192                         SIFT features per image
 #   PAIR_ANGLE=70                         max degrees between paired views
+#   KEEP_FEATURES=1                       resume: reuse features already found
 set -e
 set -o pipefail
 . "$(dirname "$0")/common.sh"
@@ -40,7 +41,14 @@ else
   FE_GPU="--SiftExtraction.use_gpu 0"; FM_GPU="--SiftMatching.use_gpu 0"
 fi
 
-rm -f database.db database.db-shm database.db-wal
+# COLMAP's default CPU matcher crashes with some faiss versions (seen with
+# COLMAP 4.2.1 + faiss 1.16.1 from Homebrew). Brute force does not use faiss.
+if colmap_has matches_importer SiftMatching.cpu_brute_force_matcher; then
+  FM_GPU="$FM_GPU --SiftMatching.cpu_brute_force_matcher 1"
+fi
+
+# KEEP_FEATURES=1 reuses features already in the database after a failed run.
+[ "${KEEP_FEATURES:-0}" = 1 ] || rm -f database.db database.db-shm database.db-wal
 rm -rf sparse
 
 stamp "finding features"
@@ -53,7 +61,7 @@ stamp "finding features"
   $FE_GPU 2>&1 | awk '/ERROR|WARN|Elapsed/ { print; fflush() }' 
 
 # Keep the log readable: one progress line in every 25, plus anything alarming.
-quiet() { awk '/ERROR|WARN|Elapsed/ { print; fflush(); next }
+quiet() { awk '/ERROR|WARN|Elapsed|terminating|Check failed/ { print; fflush(); next }
                /Processing image|Matching block|Indexing image|Processing block/ { n++; if (n % 25 == 0) { print "    ... " $0; fflush() } }'; }
 
 stamp "matching images ($MATCHER)"
