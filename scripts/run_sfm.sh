@@ -93,7 +93,7 @@ rm -rf sparse rigimg rigmask rig.json
 # Rig lock: same pictures, arranged one folder per view direction.
 IMG=images; CAMS="--ImageReader.single_camera 1"; RIGMAP=""; USE_RIG=0
 if [ "${RIG:-1}" != 0 ] && colmap_has mapper Mapper.ba_refine_sensor_from_rig \
-   && run_py "$(dirname "$0")/rig.py" prepare .; then
+   && run_py "$REPO/scripts/rig.py" prepare .; then
   USE_RIG=1; IMG=rigimg
   CAMS="--ImageReader.single_camera_per_folder 1"
   RIGMAP="--Mapper.ba_refine_sensor_from_rig 0"
@@ -150,7 +150,7 @@ mkdir -p sparse
          /Elapsed|ERROR/ { print; fflush() }' 
 
 if [ "$USE_RIG" = 1 ]; then      # back to the ordinary picture names
-  for d in sparse/*/; do [ -f "$d/images.bin" ] && run_py "$(dirname "$0")/rig.py" flatten "$d"; done
+  for d in sparse/*/; do [ -f "$d/images.bin" ] && run_py "$REPO/scripts/rig.py" flatten "$d"; done
   rm -rf rigimg rigmask
 fi
 
