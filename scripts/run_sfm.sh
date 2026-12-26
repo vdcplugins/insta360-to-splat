@@ -23,6 +23,7 @@
 #   MATCHER=exhaustive|retrieval          matching strategy
 #   FEATURES=8192                         SIFT features per image
 #   SIMILAR=40                            similar images searched per image
+#   KEEP_FEATURES=1                       resume: reuse features already found
 set -e
 set -o pipefail
 . "$(dirname "$0")/common.sh"
@@ -79,7 +80,14 @@ if [ -d masks ] && [ -n "$(ls masks 2>/dev/null | head -1)" ]; then
   echo "masks: $(ls masks | wc -l | tr -d ' ') images have hidden areas"
 fi
 
-rm -f database.db database.db-shm database.db-wal
+# COLMAP's default CPU matcher crashes with some faiss versions (seen on a Mac
+# with COLMAP 4.2.1 + faiss 1.16.1 from Homebrew). Brute force does not use faiss.
+if [ "$GPU" != 1 ] && colmap_has sequential_matcher SiftMatching.cpu_brute_force_matcher; then
+  FM_GPU="$FM_GPU --SiftMatching.cpu_brute_force_matcher 1"
+fi
+
+# KEEP_FEATURES=1 reuses features already in the database after a failed run.
+[ "${KEEP_FEATURES:-0}" = 1 ] || rm -f database.db database.db-shm database.db-wal
 rm -rf sparse rigimg rigmask rig.json
 
 # Rig lock: same pictures, arranged one folder per view direction.
@@ -107,7 +115,7 @@ if [ "$USE_RIG" = 1 ]; then
 fi
 
 # Keep the log readable: one progress line in every 25, plus anything alarming.
-quiet() { awk '/ERROR|WARN|Elapsed/ { print; fflush(); next }
+quiet() { awk '/ERROR|WARN|Elapsed|terminating|Check failed/ { print; fflush(); next }
                /Processing image|Matching block|Indexing image|Processing block/ { n++; if (n % 5 == 0) { print "    ... " $0; fflush() } }'; }
 
 stamp "matching images ($MATCHER)"
