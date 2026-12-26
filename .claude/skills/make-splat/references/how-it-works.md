@@ -20,13 +20,19 @@ a time (`v360=fisheye:flat`), so no picture ever contains the seam. The views
 near each lens's rim overlap the other lens's views, which is how the two
 halves get tied together.
 
-**The operator is removed by geometry.** No view is aimed down. The lowest
-views are centred 18° below the horizon, so with the camera held above the
-head the person holding it is outside every picture. No masking step.
+**The person holding the camera is masked, not cropped out.** Hand-held
+indoors, the holder shows up in the lower views, and dropping those views
+loses the floor. `scripts/mask_people.py` outlines every person-shaped thing,
+then keeps only the one that stays in the same part of each view direction
+across the whole video (the holder moves with the camera; framed photos and
+portraits do not). Masks land in `masks/`, black = ignore, and both COLMAP
+and Brush skip those pixels. `--show-me` turns it off, `--hide-everyone`
+masks every person.
 
-**Views per lens** (8, so 16 pictures per kept frame): centre, left, right,
-straight up, two upper diagonals, two lower corners. `--no-low-views` drops
-the lower two.
+**Views per lens** (8, so 16 pictures per kept frame). Default, for a camera
+hand-held indoors: centre, left, right, two upper diagonals, one view angled
+45° down and two lower corners. `--overhead` (camera on a pole) swaps the
+down view for one straight up and raises the lower corners.
 
 Stitched 2:1 exports (`equirect`) get 12 views cut from the panorama instead:
 six around the horizon and six angled up. These carry the stitch seam, so raw
@@ -56,19 +62,17 @@ six around the horizon and six angled up. These carry the stitch seam, so raw
 
 - One shared `PINHOLE` camera: every picture is the same synthetic view, so
   there is no lens distortion to solve for.
-- CPU feature extraction and matching. COLMAP's GPU path needs CUDA, which a
-  Mac does not have.
-- **Matching uses a chosen pair list** (`scripts/make_pairs.py`). Each frame
-  is paired with frames 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48 and 64 steps
-  away in time, and only between views that point within 70° of each other.
-  Near frames give continuity; far frames give the camera movement needed to
-  work out depth. Matching only immediate neighbours was tried first and
-  placed just 50% of a test clip, in ten fragments. Matching everything
-  against everything is the most thorough but far too slow on a CPU
-  (`MATCHER=exhaustive` forces it for small jobs).
-- **Loop detection** runs as a second pass on scenes over 70 frames or with
-  several clips, so revisited places join up and clips connect. COLMAP
-  downloads the vocabulary tree it needs on first use.
+- The camera is known exactly (focal length from view size and field of
+  view), so it is given to COLMAP and held fixed.
+- **With an NVIDIA card** (a CUDA build of COLMAP): every picture is matched
+  against every other. On a 24-second indoor clip (752 pictures, RTX 4060)
+  this placed 99% of pictures.
+- **On the CPU** (any Mac): each picture is matched against the next two
+  frames' views, then against the 40 pictures that look most similar anywhere
+  in the scene (COLMAP downloads the vocabulary tree it needs on first use).
+  On a hard test clip, fast and shaky with blank walls, this placed 62% in
+  50 minutes on a desktop; time-order matching alone placed 10-50%. A chosen
+  pair list by frame distance was tried and placed 11%; it has been removed.
 - **Incremental mapper with relaxed thresholds** (`init_min_tri_angle 4`,
   `tri_min_angle 0.75`, `abs_pose_min_num_inliers 15`, `min_num_matches 10`).
   Views cut from the same frame share one position, so many image pairs have
@@ -81,9 +85,8 @@ six around the horizon and six angled up. These carry the stitch seam, so raw
 - **Global mapper (GLOMAP).** On an indoor walk it placed 39 of 360 images
   where the incremental mapper placed most of them from the same matches.
 - **Rig constraint** (telling COLMAP the 16 views of a frame are rigidly
-  attached). Produced solver errors and split the scene into about four small
-  parts; the unconstrained mapper connected roughly twice as many images at
-  the same accuracy.
+  attached), tried on pictures cut with the ideal fisheye model. See "Known
+  limits" below: it works once the lens shape is corrected.
 - **Stitching first** (cubemap or panorama tiles). Works, but bakes in the
   seam.
 
@@ -95,16 +98,27 @@ every 5,000 steps into `output/`, and the last one is copied to
 `<name>.ply`. `MAX_RES` and `BRUSH_ARGS` pass limits through; see
 `tools/brush/brush_app --help`.
 
+## Known limits, and what is coming
+
+- **The lens model is approximate.** Views are cut assuming an ideal fisheye.
+  On an Insta360 X6 the real lens differs enough to put features about 20 px
+  off. Measuring the lens from the clip and locking the 16 views of each
+  moment into one rig cut the error from 2.3 px to 0.6 px, removed ghosting,
+  and shortened the camera solve from 48 minutes to 7. That was done by hand
+  and is not in these scripts yet.
+- **Resolution.** A clip shot in 4K gives each view only about 850 px of real
+  detail. Shoot in the camera's highest mode.
+
 ## What has been tested
 
 Be straight with the person about this when something misbehaves.
 
-- **Tested:** frame extraction on a real dual-stream `.insv` (one file, two
-  2880x2880 video streams); COLMAP 4.2.1 CPU feature extraction, sequential
-  matching with loop detection, and its automatic vocabulary-tree download.
-  The pipeline design (per-lens views, relaxed incremental mapper, Brush
-  training) produced a good splat of an indoor walk-through with GPU COLMAP.
+- **Tested (Windows, NVIDIA card):** frame extraction on real dual-stream
+  `.insv` files; person masking; GPU matching and the camera solve; Brush
+  training with masks. Each stage was run by itself; `make-splat.sh` as one
+  command has only been syntax-checked since masking was added.
+- **Tested (CPU matching):** the time-order plus similar-image matcher, on one
+  hard clip, on a desktop.
 - **Not tested:** anything on an actual Mac, including `setup.sh`; the `pair`,
-  `sbs` and `equirect` input layouts; outdoor scenes; runs larger than about
-  700 pictures on the CPU; multiple clips combined into one scene.
-
+  `sbs` and `equirect` input layouts; outdoor scenes; multiple clips combined
+  into one scene.

@@ -30,8 +30,10 @@ import glob
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
+import zlib
 
 import numpy as np
 
@@ -46,28 +48,98 @@ EQUIRECT_VIEWS = [
 ]
 
 
-def lens_views(hfov, low=True):
+def lens_views(hfov, low=True, scene="interior"):
     """View directions (yaw, pitch) cut from ONE fisheye lens.
 
     A view centred M degrees off the lens axis reaches M + hfov/2 at its edge.
     That is kept a few degrees inside the lens's ~96.5 degree usable radius so
-    there are no black corners. The lowest views stop well short of straight
-    down, which keeps the camera operator out of frame.
+    there are no black corners.
+
+    interior: for rooms. Three level views, two angled up at the top of the
+              walls and the ceiling, three angled down at the floor and the
+              lower walls. The downward ones see the person holding the
+              camera, which the exclusion cone masks out.
+    overhead: for spaces where the subject is above (exposed structure,
+              ducts, trusses). Biased up, with two shallow downward views.
     """
     half = hfov / 2.0
     m = 92.0 - half
     h = min(50.0, m)
-    u = min(50.0, m)
     du = round(0.70 * h, 1)
-    dl = round(0.50 * h, 1)
-    views = [
-        (0.0, 0.0), (h, 0.0), (-h, 0.0),   # horizon: centre / right / left
-        (0.0, u),                           # up
-        (du, du), (-du, du),                # upper diagonals
-    ]
-    if low:
-        views += [(dl, -18.0), (-dl, -18.0)]   # lower corners (floor, not the feet)
-    return views
+    if scene == "overhead":
+        views = [(0.0, 0.0), (h, 0.0), (-h, 0.0), (0.0, h), (du, du), (-du, du)]
+        down = [(round(0.50 * h, 1), -18.0), (-round(0.50 * h, 1), -18.0)]
+    else:
+        views = [(0.0, 0.0), (h, 0.0), (-h, 0.0), (du, du), (-du, du)]
+        d = min(45.0, m)
+        down = [(0.0, -d), (round(0.7 * h, 1), -25.0), (-round(0.7 * h, 1), -25.0)]
+    return views + (down if low else [])
+
+
+def write_gray_png(path, img):
+    """Minimal 8-bit grayscale PNG writer (no image library needed)."""
+    h, w = img.shape
+    raw = b"".join(b"\x00" + img[y].tobytes() for y in range(h))
+
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 6))
+                + chunk(b"IEND", b""))
+
+
+def cone_mask(pitch, hfov, size, cone):
+    """Mask for one view: 0 (ignore) where the pixel looks into the cone of
+    `cone` degrees around straight down, 255 (keep) elsewhere.
+
+    The person holding the camera is always in the same place relative to
+    it: below. Each view's direction is known, so the pixels that look down
+    at them can be worked out exactly, once, and reused for every frame.
+    Only the view's pitch matters; turning left or right does not change how
+    far below the horizon a pixel looks.
+    """
+    f = (size / 2.0) / np.tan(np.radians(hfov / 2.0))
+    c = (size - 1) / 2.0
+    u, v = np.meshgrid(np.arange(size) - c, np.arange(size) - c)
+    x, y, z = u / f, -v / f, np.ones_like(u, dtype=np.float64)     # y is up
+    p = np.radians(pitch)
+    up = (np.cos(p) * y + np.sin(p) * z) / np.sqrt(x * x + y * y + z * z)
+    from_nadir = np.degrees(np.arccos(np.clip(-up, -1.0, 1.0)))
+    return np.where(from_nadir < cone, 0, 255).astype(np.uint8)
+
+
+def write_masks(out, slots, hfov, size, cone):
+    """One mask per image in <out>/masks/, named <image>.png.
+
+    Black = ignore. COLMAP reads these when finding features and Brush when
+    training, so whatever is under the camera neither confuses the camera
+    solve nor ends up in the splat. Returns the share of pixels masked.
+    """
+    images_dir, masks_dir = os.path.join(out, "images"), os.path.join(out, "masks")
+    if os.path.isdir(masks_dir):
+        shutil.rmtree(masks_dir)
+    os.makedirs(masks_dir)
+    cache, masked, total = {}, 0, 0
+    for i, (_, pitch, _) in enumerate(slots):
+        key = round(pitch, 3)
+        if key not in cache:
+            tmp = os.path.join(masks_dir, f"_slot_{len(cache):02d}.png")
+            m = cone_mask(pitch, hfov, size, cone)
+            write_gray_png(tmp, m)
+            cache[key] = (tmp, float((m == 0).mean()))
+    for name in sorted(os.listdir(images_dir)):
+        slot = int(name.rsplit("_s", 1)[1].split(".")[0])
+        src, frac = cache[round(slots[slot][1], 3)]
+        shutil.copyfile(src, os.path.join(masks_dir, name + ".png"))
+        masked += frac
+        total += 1
+    for tmp, _ in cache.values():
+        os.remove(tmp)
+    return masked / max(1, total)
 
 
 def die(msg):
@@ -192,7 +264,7 @@ def lens_sources(layout):
 
 
 def extract_clip(inputs, layout, keep, fps, start, images_dir, prefix,
-                 ih_fov, hfov, size, quality, low=True, chunk=50):
+                 ih_fov, hfov, size, quality, low=True, scene="interior", chunk=50):
     """Reproject the kept frames of one clip into flat views.
 
     ffmpeg's expression parser gives up above ~100 select terms, so the kept
@@ -202,7 +274,7 @@ def extract_clip(inputs, layout, keep, fps, start, images_dir, prefix,
     if layout == "equirect":
         views, proj = EQUIRECT_VIEWS, "v360=e:flat"
     else:
-        views = lens_views(hfov, low)
+        views = lens_views(hfov, low, scene)
         proj = f"v360=fisheye:flat:ih_fov={ih_fov}:iv_fov={ih_fov}"
     sources, prefix_chains = lens_sources(layout)
     nv = len(views)
@@ -269,6 +341,14 @@ def main():
     ap.add_argument("--size", type=int, default=1200, help="pixel size of each square view")
     ap.add_argument("--ih-fov", type=float, default=193.0, help="fisheye lens field of view")
     ap.add_argument("--quality", type=int, default=2, help="JPEG quality, 2 (best) to 31")
+    ap.add_argument("--scene", choices=["interior", "overhead"], default="interior",
+                    help="interior = rooms (level, up and down views); overhead = "
+                         "the subject is above, e.g. exposed structure (biased up)")
+    ap.add_argument("--exclude-cone", type=float, default=0.0,
+                    help="ignore everything within this many degrees of straight "
+                         "down (where the camera holder is). 40 suits a camera on "
+                         "a stick overhead; 60 or more if it was hand-held at "
+                         "head height. 0 = off")
     ap.add_argument("--no-low-views", action="store_true",
                     help="leave out the two downward-angled views per lens (use "
                          "when the person holding the camera shows up in them)")
@@ -341,7 +421,7 @@ def main():
         print(f"[select] short video: rate raised to reach about {args.min_frames} frames")
 
     views_per_frame = (len(EQUIRECT_VIEWS) if clips[0]["layout"] == "equirect"
-                       else 2 * len(lens_views(args.hfov, not args.no_low_views)))
+                       else 2 * len(lens_views(args.hfov, not args.no_low_views, args.scene)))
     print(f"[select] total {total} frames -> about {total * views_per_frame} images")
 
     # Direction of every view slot, as [yaw, pitch, lens]; used to choose
@@ -349,7 +429,7 @@ def main():
     if clips[0]["layout"] == "equirect":
         slots = [[y, p, 0] for (y, p) in EQUIRECT_VIEWS]
     else:
-        ring = lens_views(args.hfov, not args.no_low_views)
+        ring = lens_views(args.hfov, not args.no_low_views, args.scene)
         slots = [[y, p, lens] for lens in (0, 1) for (y, p) in ring]
     summary = {
         "frames": total, "views_per_frame": views_per_frame, "slots": slots,
@@ -371,9 +451,16 @@ def main():
         print(f"[cut] {os.path.basename(c['video'])} ...", flush=True)
         extract_clip(c["inputs"], c["layout"], c["keep"], c["fps"], args.start,
                      images_dir, c["prefix"], args.ih_fov, args.hfov, args.size,
-                     args.quality, low=not args.no_low_views)
+                     args.quality, low=not args.no_low_views, scene=args.scene)
     n = len(glob.glob(os.path.join(images_dir, "*.jpg")))
     summary["images"] = n
+    summary["exclude_cone"] = args.exclude_cone
+    if args.exclude_cone > 0:
+        share = write_masks(args.out, slots, args.hfov, args.size, args.exclude_cone)
+        print(f"[mask] {args.exclude_cone:g} degree cone below the camera masked out "
+              f"({share * 100:.0f}% of all pixels)")
+    elif os.path.isdir(os.path.join(args.out, "masks")):
+        shutil.rmtree(os.path.join(args.out, "masks"))
     with open(os.path.join(args.out, "extract.json"), "w") as f:
         json.dump(summary, f, indent=1)
     print(f"[done] {total} frames -> {n} images in {images_dir}")

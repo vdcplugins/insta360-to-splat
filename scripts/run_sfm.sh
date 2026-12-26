@@ -4,17 +4,22 @@
 # Usage: bash scripts/run_sfm.sh <scene_dir>
 #   <scene_dir> must contain images/ from extract_sharp.py.
 #
-# Runs on the CPU, which is what a Mac has for this job. Settings that matter:
-#   - one shared PINHOLE camera (every image is the same synthetic view size)
+# Settings that matter:
+#   - the camera is known exactly (synthetic views), so it is given to COLMAP
+#     and held fixed
 #   - incremental mapper with relaxed thresholds, no rig constraint
-#   - matching uses a chosen pair list (scripts/make_pairs.py): each frame
-#     against near AND far frames in time, only between views that face
-#     similar directions; plus loop detection on long or multi-clip scenes
+#   - if the scene has masks/ (the camera holder), those pixels are skipped
+#   - with an NVIDIA card (CUDA build of COLMAP): every image is matched
+#     against every other, the most thorough option
+#   - on the CPU (a Mac): each image is matched against the next two frames'
+#     views, then against the images that LOOK most similar anywhere in the
+#     scene (vocabulary-tree search)
 #
 # Environment overrides:
-#   MATCHER=pairs|exhaustive|sequential   matching strategy (default pairs)
+#   SPLAT_GPU=auto|1|0                    use the GPU for features and matching
+#   MATCHER=exhaustive|retrieval          matching strategy
 #   FEATURES=8192                         SIFT features per image
-#   PAIR_ANGLE=70                         max degrees between paired views
+#   SIMILAR=40                            similar images searched per image
 set -e
 set -o pipefail
 . "$(dirname "$0")/common.sh"
@@ -27,17 +32,48 @@ cd "$SCENE"
 N=$(ls images | wc -l | tr -d ' ')
 VPF=$(sed -n 's/.*"views_per_frame": *\([0-9]*\).*/\1/p' extract.json 2>/dev/null | head -1)
 VPF=${VPF:-16}
-FEATURES="${FEATURES:-8192}"
 FRAMES=$(( N / VPF ))
-MATCHER="${MATCHER:-pairs}"
+
+# GPU: COLMAP's fast path needs CUDA (NVIDIA). auto = use it when this build has it.
+GPU="${SPLAT_GPU:-auto}"
+if [ "$GPU" = "auto" ]; then
+  if "$COLMAP" -h 2>&1 | grep -qi "with CUDA"; then GPU=1; else GPU=0; fi
+fi
+if [ "$GPU" = 1 ]; then DEF_MATCHER=exhaustive; DEF_FEATURES=16384
+else DEF_MATCHER=retrieval; DEF_FEATURES=8192; fi
+[ "$N" -gt 2500 ] && DEF_MATCHER=retrieval
+MATCHER="${MATCHER:-$DEF_MATCHER}"
+FEATURES="${FEATURES:-$DEF_FEATURES}"
 echo "COLMAP: $COLMAP"
-echo "$N images, $VPF views per frame, matcher: $MATCHER, features: $FEATURES"
+echo "$N images ($FRAMES frames x $VPF views), GPU: $GPU, matcher: $MATCHER, features: $FEATURES"
 
 # GPU switches were renamed in COLMAP 3.12+.
 if colmap_has feature_extractor FeatureExtraction.use_gpu; then
-  FE_GPU="--FeatureExtraction.use_gpu 0"; FM_GPU="--FeatureMatching.use_gpu 0"
+  FE_GPU="--FeatureExtraction.use_gpu $GPU"; FM_GPU="--FeatureMatching.use_gpu $GPU"
 else
-  FE_GPU="--SiftExtraction.use_gpu 0"; FM_GPU="--SiftMatching.use_gpu 0"
+  FE_GPU="--SiftExtraction.use_gpu $GPU"; FM_GPU="--SiftMatching.use_gpu $GPU"
+fi
+
+# The views are synthetic, so the camera is known exactly: focal length from
+# the view size and field of view, centre in the middle. Telling COLMAP this
+# (and holding it fixed) matters a great deal; left to guess, it starts from a
+# focal length more than twice too long and the reconstruction falls apart.
+SIZE=$(sed -n 's/.*"size": *\([0-9]*\).*/\1/p' extract.json 2>/dev/null | head -1)
+HFOV=$(sed -n 's/.*"hfov": *\([0-9.]*\).*/\1/p' extract.json 2>/dev/null | head -1)
+CAM=""; FIXCAM=""
+if [ -n "$SIZE" ] && [ -n "$HFOV" ]; then
+  FOCAL=$(awk -v s="$SIZE" -v h="$HFOV" 'BEGIN { a = h / 2 * 3.14159265358979 / 180; printf "%.3f", (s / 2) / (sin(a) / cos(a)) }')
+  HALF=$(awk -v s="$SIZE" 'BEGIN { printf "%.1f", s / 2 }')
+  CAM="--ImageReader.camera_params $FOCAL,$FOCAL,$HALF,$HALF"
+  FIXCAM="--Mapper.ba_refine_focal_length 0 --Mapper.ba_refine_extra_params 0"
+  echo "camera: ${SIZE}px views, ${HFOV} degree field of view, focal length $FOCAL px (fixed)"
+fi
+
+# Masks hide the camera holder: masks/<image name>.png, black = skip.
+MASK=""
+if [ -d masks ] && [ -n "$(ls masks 2>/dev/null | head -1)" ]; then
+  MASK="--ImageReader.mask_path masks"
+  echo "masks: $(ls masks | wc -l | tr -d ' ') images have hidden areas"
 fi
 
 rm -f database.db database.db-shm database.db-wal
@@ -48,39 +84,29 @@ stamp "finding features"
   --database_path database.db \
   --image_path images \
   --ImageReader.camera_model PINHOLE \
-  --ImageReader.single_camera 1 \
+  --ImageReader.single_camera 1 $CAM $MASK \
   --SiftExtraction.max_num_features "$FEATURES" \
   $FE_GPU 2>&1 | awk '/ERROR|WARN|Elapsed/ { print; fflush() }' 
 
 # Keep the log readable: one progress line in every 25, plus anything alarming.
 quiet() { awk '/ERROR|WARN|Elapsed/ { print; fflush(); next }
-               /Processing image|Matching block|Indexing image|Processing block/ { n++; if (n % 25 == 0) { print "    ... " $0; fflush() } }'; }
+               /Processing image|Matching block|Indexing image|Processing block/ { n++; if (n % 5 == 0) { print "    ... " $0; fflush() } }'; }
 
 stamp "matching images ($MATCHER)"
 if [ "$MATCHER" = "exhaustive" ]; then
   "$COLMAP" exhaustive_matcher --database_path database.db $FM_GPU 2>&1 | quiet
-elif [ "$MATCHER" = "sequential" ]; then
-  "$COLMAP" sequential_matcher --database_path database.db $FM_GPU \
-      --SequentialMatching.overlap $(( VPF * 3 )) 2>&1 | quiet
 else
-  # Chosen pairs: near and far frames in time, views facing similar ways.
-  run_py "$REPO/scripts/make_pairs.py" .
-  "$COLMAP" matches_importer --database_path database.db $FM_GPU \
-      --match_list_path pairs.txt --match_type pairs 2>&1 | quiet
-  # Long walks and multi-clip scenes: also look for places seen twice, so a
-  # loop joins up and separate clips connect.
-  NCLIPS=$(ls images | cut -d_ -f1 | sort -u | wc -l | tr -d ' ')
-  if [ "$FRAMES" -gt 70 ] || [ "$NCLIPS" -gt 1 ]; then
-    stamp "looking for revisited places"
-    LOOP="--SequentialMatching.loop_detection 1
-          --SequentialMatching.loop_detection_period $VPF
-          --SequentialMatching.loop_detection_num_images 40"
-    [ -n "${VOCAB_TREE:-}" ] && LOOP="$LOOP --SequentialMatching.vocab_tree_path $VOCAB_TREE"
-    if ! "$COLMAP" sequential_matcher --database_path database.db $FM_GPU \
-          --SequentialMatching.overlap 1 --SequentialMatching.quadratic_overlap 0 \
-          $LOOP 2>&1 | quiet; then
-      echo "WARNING: loop detection failed; continuing without it."
-    fi
+  # Nearest in time: the rest of this frame's views and the next two frames.
+  "$COLMAP" sequential_matcher --database_path database.db $FM_GPU \
+      --SequentialMatching.overlap $(( VPF * 3 )) \
+      --SequentialMatching.quadratic_overlap 0 2>&1 | quiet
+  # Most similar anywhere: finds overlapping views the time order misses,
+  # joins loops, and connects separate clips.
+  stamp "matching similar-looking images"
+  VT=""; [ -n "${VOCAB_TREE:-}" ] && VT="--VocabTreeMatching.vocab_tree_path $VOCAB_TREE"
+  if ! "$COLMAP" vocab_tree_matcher --database_path database.db $FM_GPU \
+        --VocabTreeMatching.num_images "${SIMILAR:-40}" $VT 2>&1 | quiet; then
+    echo "WARNING: similar-image matching failed; continuing with time-order matches only."
   fi
 fi
 
@@ -93,7 +119,7 @@ mkdir -p sparse
   --Mapper.init_min_tri_angle 4 \
   --Mapper.tri_min_angle 0.75 \
   --Mapper.abs_pose_min_num_inliers 15 \
-  --Mapper.min_num_matches 10 2>&1 \
+  --Mapper.min_num_matches 10 $FIXCAM 2>&1 \
   | awk '/Registering image #/ { n++; if (n % 50 == 0) { print "    ... " n " images placed"; fflush() } next }
          /Elapsed|ERROR/ { print; fflush() }' 
 

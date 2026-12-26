@@ -37,6 +37,18 @@ if [ -d recon/sparse ] && [ ! -d recon/sparse/0 ]; then
   mv recon/sparse/*.bin recon/sparse/0/ 2>/dev/null || true
 fi
 
+# Masks (the camera holder, the cone under the camera): Brush ignores the
+# black parts of recon/masks/<image name>.png while training.
+rm -rf recon/masks
+if [ -d masks ] && [ -n "$(ls masks 2>/dev/null | head -1)" ]; then
+  mkdir -p recon/masks
+  for m in masks/*.png; do
+    b="$(basename "$m" .png)"          # v01_f00001_s00.jpg
+    [ -f "recon/images/$b" ] && cp "$m" "recon/masks/${b%.*}.png"
+  done
+  echo "masks: $(ls recon/masks | wc -l | tr -d ' ') copied for training"
+fi
+
 # Flag names differ between Brush versions; ask the binary.
 HELP="$("$BRUSH" --help 2>&1 || true)"
 if echo "$HELP" | grep -q -- "--total-train-iters"; then STEPFLAG="--total-train-iters"

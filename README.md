@@ -34,9 +34,13 @@ leave it running overnight.
 
 These make more difference than any setting.
 
-- **Hold the camera above your head on the stick, stick straight up.** The
-  pictures used are everything except straight down, so you stay out of them
-  as long as the camera is above you.
+- **Hold the camera above your head on the stick, stick straight up.** You are
+  found and hidden automatically, but the less of you in the picture, the more
+  of the room there is to use.
+- **Use the camera's highest video setting** (8K or 5.7K, not 4K). It is the
+  single biggest improvement to sharpness.
+- **Stop recording before you lower the camera.** The last second, with a hand
+  reaching for the button, is the hardest part to clean up.
 - **Walk slowly and smoothly.** About half normal walking pace. Blurry frames
   are thrown away, so rushing leaves gaps.
 - **Do not stand still and spin.** The software works out depth from the camera

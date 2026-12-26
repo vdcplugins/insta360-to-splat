@@ -10,7 +10,14 @@
 #   --quick      fast, rough preview (about a quarter of the time)
 #   --best       more frames and detail, much slower
 #   --redo       start over, ignoring finished stages
-#   --no-low-views   leave out downward views (if the camera holder shows up)
+#   --overhead   the camera was on a pole above everyone's head (outdoors,
+#                big spaces); the default assumes it was hand-held indoors
+#   --show-me    do not hide the person holding the camera
+#   --hide-everyone  hide every person, not only the one holding the camera
+#   --no-low-views   leave out downward views
+#
+# The person holding the camera is found and hidden automatically. Framed
+# photos and portraits in the room are left alone.
 #
 # Stages already finished are skipped, so the same command resumes after an
 # interruption. Everything lands in scenes/<scene-name>/, and the finished
@@ -20,20 +27,23 @@ set -o pipefail
 cd "$(dirname "$0")"
 . scripts/common.sh
 
-RATE=2; MAXF=200; SIZE=1200; STEPS=30000; FEATS=8192
-REDO=0; EXTRA=""; NAME=""; VIDEOS=()
+RATE=2; MAXF=200; SIZE=1200; STEPS=30000; FEATS=""
+REDO=0; EXTRA=""; NAME=""; VIDEOS=(); HIDE=pilot
 for a in "$@"; do
   case "$a" in
     --quick) RATE=1; MAXF=80; SIZE=1000; STEPS=7000; FEATS=4096 ;;
-    --best)  RATE=3; MAXF=400; SIZE=1400; STEPS=30000; FEATS=8192 ;;
+    --best)  RATE=3; MAXF=400; SIZE=1400; STEPS=30000 ;;
     --redo)  REDO=1 ;;
     --no-low-views) EXTRA="$EXTRA --no-low-views" ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --overhead)  EXTRA="$EXTRA --scene overhead" ;;
+    --show-me)   HIDE=none ;;
+    --hide-everyone) HIDE=everyone ;;
+    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "unknown option: $a" >&2; exit 1 ;;
     *) if [ -z "$NAME" ]; then NAME="$a"; else VIDEOS+=("$a"); fi ;;
   esac
 done
-[ -n "$NAME" ] || { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[ -n "$NAME" ] || { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 case "$NAME" in */*|*.insv|*.mp4|*.INSV|*.MP4)
   echo "ERROR: the first argument is a short name for the place (for example: farmhouse), not a file." >&2; exit 1 ;;
 esac
@@ -79,14 +89,27 @@ if [ -f "$SCENE/extract.json" ]; then
 else
   stamp "[1/3] picking sharp frames"
   run_py scripts/extract_sharp.py "${VIDEOS[@]}" --out "$SCENE" \
-    --rate "$RATE" --max-frames "$MAXF" --size "$SIZE" $EXTRA
+    --rate "$RATE" --max-frames "$MAXF" --size "$SIZE" $EXTRA ${EXTRACT_ARGS:-}
+fi
+
+# Hide the person holding the camera, so they do not end up in the splat as
+# a ghost. The first run downloads the detector (a few minutes, once).
+if [ "$HIDE" = none ] || [ -f "$SCENE/people.json" ] || [ -f "$SCENE/sparse/best.txt" ]; then
+  :
+else
+  stamp "[1/3] finding and hiding the person holding the camera"
+  PEOPLE_ARGS=""; [ "$HIDE" = everyone ] && PEOPLE_ARGS="--everyone"
+  if ! run_py scripts/mask_people.py "$SCENE" $PEOPLE_ARGS; then
+    echo "WARNING: could not hide the camera holder; carrying on without. They may show up in the splat."
+  fi
 fi
 
 if [ -f "$SCENE/sparse/best.txt" ]; then
   echo "[2/3] camera positions already solved, skipping"
 else
   stamp "[2/3] solving camera positions (the slow part)"
-  FEATURES="$FEATS" bash scripts/run_sfm.sh "$SCENE"
+  [ -n "$FEATS" ] && export FEATURES="$FEATS"
+  bash scripts/run_sfm.sh "$SCENE"
 fi
 
 if [ -f "$SCENE/$NAME.ply" ]; then

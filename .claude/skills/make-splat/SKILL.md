@@ -106,11 +106,14 @@ When `[1/3]` finishes, open three or four images from
 - **Upright and sensible.** Walls vertical, ground at the bottom. Sideways or
   upside-down pictures mean the camera was not held upright, or the file is a
   layout the scripts guessed wrong; see troubleshooting.
-- **The person holding the camera.** The two lowest views per lens end in
-  `_s06`, `_s07`, `_s14`, `_s15`. If a head, hat or shoulders shows in them,
-  stop the run and restart with `--redo --no-low-views`. A sliver at the very
-  bottom edge of a few frames is tolerable; a person in most frames will be
-  baked into the scene as a ghost.
+- **The person holding the camera** is found and hidden automatically after
+  frames are picked (`people.json` and `masks/` appear in the scene folder).
+  To see what was hidden, run
+  `scripts/mask_people.py scenes/<name> --preview` and open a few pictures in
+  `masks_preview/`: magenta is hidden, cyan is a person-shaped thing that was
+  kept (framed photos, portraits). If the holder is not magenta, or a family
+  photo is, say so before the long stages run. `--hide-everyone` hides every
+  person; `--show-me` hides no one.
 - **Sharpness and exposure.** Mostly crisp, not black, not blown out.
 
 It is worth stopping a bad run here. Stage 2 is the expensive one.

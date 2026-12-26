@@ -54,8 +54,12 @@ and tell the person what you changed.
 **Black corners in the images.** The lens covers less than assumed. Lower
 `--hfov` (try 75) or `--ih-fov` (try 185) on `extract_sharp.py`.
 
-**The camera holder appears in the low views.** `--no-low-views`. Next time,
-hold the camera higher.
+**The camera holder shows up in the splat as a ghost.** They should have been
+hidden automatically; check `people.json` exists in the scene folder and look
+at `scripts/mask_people.py scenes/<name> --preview`. If the detector missed
+them, `--redo --hide-everyone` is the blunt fix (it also hides photos of
+people), and `--redo --no-low-views` drops the downward views entirely at the
+cost of the floor. Next time, hold the camera higher.
 
 **Very few frames kept, many "blurry blocks skipped".** The footage is shaky or
 dark. It can still work; if stage 2 then does badly, the fix is refilming
