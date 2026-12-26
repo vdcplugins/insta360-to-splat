@@ -59,12 +59,6 @@ mkdir -p "$SCENE"
 LOG="$SCENE/log.txt"
 exec > >(tee -a "$LOG") 2>&1
 
-run_py() {
-  if command -v uv >/dev/null 2>&1; then uv run --quiet --script "$@"
-  elif command -v python3 >/dev/null 2>&1; then python3 "$@"
-  else python "$@"; fi
-}
-
 # Macs with 8 GB of memory need a lighter training load.
 if [ "$(uname -s)" = "Darwin" ]; then
   MEM_GB=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 ))

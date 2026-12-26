@@ -7,14 +7,14 @@
 # Runs on the CPU, which is what a Mac has for this job. Settings that matter:
 #   - one shared PINHOLE camera (every image is the same synthetic view size)
 #   - incremental mapper with relaxed thresholds, no rig constraint
-#   - small jobs: every image is compared with every other (most thorough)
-#     large jobs: each image is compared with its neighbours in time, plus
-#     loop detection so a walk that returns to its start joins up
+#   - matching uses a chosen pair list (scripts/make_pairs.py): each frame
+#     against near AND far frames in time, only between views that face
+#     similar directions; plus loop detection on long or multi-clip scenes
 #
 # Environment overrides:
-#   MATCHER=exhaustive|sequential   force the matching strategy
-#   FEATURES=8192                   SIFT features per image
-#   EXHAUSTIVE_MAX=500              image count at or below which exhaustive is used
+#   MATCHER=pairs|exhaustive|sequential   matching strategy (default pairs)
+#   FEATURES=8192                         SIFT features per image
+#   PAIR_ANGLE=70                         max degrees between paired views
 set -e
 set -o pipefail
 . "$(dirname "$0")/common.sh"
@@ -28,10 +28,8 @@ N=$(ls images | wc -l | tr -d ' ')
 VPF=$(sed -n 's/.*"views_per_frame": *\([0-9]*\).*/\1/p' extract.json 2>/dev/null | head -1)
 VPF=${VPF:-16}
 FEATURES="${FEATURES:-8192}"
-EXHAUSTIVE_MAX="${EXHAUSTIVE_MAX:-500}"
-if [ -z "${MATCHER:-}" ]; then
-  if [ "$N" -le "$EXHAUSTIVE_MAX" ]; then MATCHER=exhaustive; else MATCHER=sequential; fi
-fi
+FRAMES=$(( N / VPF ))
+MATCHER="${MATCHER:-pairs}"
 echo "COLMAP: $COLMAP"
 echo "$N images, $VPF views per frame, matcher: $MATCHER, features: $FEATURES"
 
@@ -52,31 +50,37 @@ stamp "finding features"
   --ImageReader.camera_model PINHOLE \
   --ImageReader.single_camera 1 \
   --SiftExtraction.max_num_features "$FEATURES" \
-  $FE_GPU 2>&1 | grep -v -E "^$|Processed file|Name:|Dimensions:|Camera:|Focal Length:|Features:" || true
+  $FE_GPU 2>&1 | awk '/ERROR|WARN|Elapsed/ { print; fflush() }' 
+
+# Keep the log readable: one progress line in every 25, plus anything alarming.
+quiet() { awk '/ERROR|WARN|Elapsed/ { print; fflush(); next }
+               /Processing image|Matching block|Indexing image|Processing block/ { n++; if (n % 25 == 0) { print "    ... " $0; fflush() } }'; }
 
 stamp "matching images ($MATCHER)"
 if [ "$MATCHER" = "exhaustive" ]; then
-  "$COLMAP" exhaustive_matcher --database_path database.db $FM_GPU 2>&1
+  "$COLMAP" exhaustive_matcher --database_path database.db $FM_GPU 2>&1 | quiet
+elif [ "$MATCHER" = "sequential" ]; then
+  "$COLMAP" sequential_matcher --database_path database.db $FM_GPU \
+      --SequentialMatching.overlap $(( VPF * 3 )) 2>&1 | quiet
 else
-  # Neighbours in time: the rest of this frame's views plus the next 2 frames.
-  OVERLAP=$(( VPF * 3 ))
-  LOOP=""
-  if colmap_has sequential_matcher SequentialMatching.loop_detection; then
-    # Check a frame for a revisit about once per frame of video.
+  # Chosen pairs: near and far frames in time, views facing similar ways.
+  run_py "$REPO/scripts/make_pairs.py" .
+  "$COLMAP" matches_importer --database_path database.db $FM_GPU \
+      --match_list_path pairs.txt --match_type pairs 2>&1 | quiet
+  # Long walks and multi-clip scenes: also look for places seen twice, so a
+  # loop joins up and separate clips connect.
+  NCLIPS=$(ls images | cut -d_ -f1 | sort -u | wc -l | tr -d ' ')
+  if [ "$FRAMES" -gt 70 ] || [ "$NCLIPS" -gt 1 ]; then
+    stamp "looking for revisited places"
     LOOP="--SequentialMatching.loop_detection 1
           --SequentialMatching.loop_detection_period $VPF
           --SequentialMatching.loop_detection_num_images 40"
-    if [ -n "${VOCAB_TREE:-}" ]; then
-      LOOP="$LOOP --SequentialMatching.vocab_tree_path $VOCAB_TREE"
+    [ -n "${VOCAB_TREE:-}" ] && LOOP="$LOOP --SequentialMatching.vocab_tree_path $VOCAB_TREE"
+    if ! "$COLMAP" sequential_matcher --database_path database.db $FM_GPU \
+          --SequentialMatching.overlap 1 --SequentialMatching.quadratic_overlap 0 \
+          $LOOP 2>&1 | quiet; then
+      echo "WARNING: loop detection failed; continuing without it."
     fi
-  fi
-  if ! "$COLMAP" sequential_matcher --database_path database.db $FM_GPU \
-        --SequentialMatching.overlap "$OVERLAP" \
-        --SequentialMatching.quadratic_overlap 0 $LOOP 2>&1; then
-    echo "WARNING: matching with loop detection failed, retrying without it."
-    "$COLMAP" sequential_matcher --database_path database.db $FM_GPU \
-        --SequentialMatching.overlap "$OVERLAP" \
-        --SequentialMatching.quadratic_overlap 0 2>&1
   fi
 fi
 
@@ -89,8 +93,9 @@ mkdir -p sparse
   --Mapper.init_min_tri_angle 4 \
   --Mapper.tri_min_angle 0.75 \
   --Mapper.abs_pose_min_num_inliers 15 \
-  --Mapper.min_num_matches 10 2>&1 | grep -E "Registering image #|Elapsed|ERROR|WARN" \
-  | awk '/Registering image/ { n++; if (n % 50 == 0) print "    ... " n " images placed"; next } { print }' || true
+  --Mapper.min_num_matches 10 2>&1 \
+  | awk '/Registering image #/ { n++; if (n % 50 == 0) { print "    ... " n " images placed"; fflush() } next }
+         /Elapsed|ERROR/ { print; fflush() }' 
 
 stamp "result"
 best=""; bestn=-1

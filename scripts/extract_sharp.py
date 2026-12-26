@@ -344,8 +344,15 @@ def main():
                        else 2 * len(lens_views(args.hfov, not args.no_low_views)))
     print(f"[select] total {total} frames -> about {total * views_per_frame} images")
 
+    # Direction of every view slot, as [yaw, pitch, lens]; used to choose
+    # which image pairs are worth matching.
+    if clips[0]["layout"] == "equirect":
+        slots = [[y, p, 0] for (y, p) in EQUIRECT_VIEWS]
+    else:
+        ring = lens_views(args.hfov, not args.no_low_views)
+        slots = [[y, p, lens] for lens in (0, 1) for (y, p) in ring]
     summary = {
-        "frames": total, "views_per_frame": views_per_frame,
+        "frames": total, "views_per_frame": views_per_frame, "slots": slots,
         "hfov": args.hfov, "size": args.size,
         "clips": [{"video": os.path.basename(c["video"]), "layout": c["layout"],
                    "fps": c["fps"], "source_frames": len(c["scores"]),

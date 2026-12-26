@@ -35,4 +35,10 @@ colmap_has() {  # colmap_has <command> <Option.name>
   "$COLMAP" "$1" -h 2>&1 | grep -q -- "--$2 "
 }
 
+run_py() {      # uv if present (handles Python and numpy), else plain python
+  if command -v uv >/dev/null 2>&1; then uv run --quiet --script "$@"
+  elif command -v python3 >/dev/null 2>&1 && python3 -c "" 2>/dev/null; then python3 "$@"
+  else python "$@"; fi
+}
+
 stamp() { echo; echo "=== $1  ($(date '+%H:%M:%S')) ==="; }

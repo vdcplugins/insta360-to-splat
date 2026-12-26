@@ -74,14 +74,14 @@ of usefulness:
    when the breaks are at turns and doorways.
 3. If clips do not connect to each other but each works alone, they do not
    overlap enough. Process them as separate scenes, or film a linking walk.
-4. For a small job that used sequential matching, force the thorough matcher:
+4. For a small job, force the thorough matcher:
    `MATCHER=exhaustive bash scripts/run_sfm.sh scenes/<name>`. Cost grows with
    the square of the image count, so only under about 1,500 images.
 5. More features: `FEATURES=16384 bash scripts/run_sfm.sh scenes/<name>`.
    Helps on plain walls and low-texture rooms. Roughly doubles matching time.
 
 **Loop detection fails or cannot download its vocabulary tree.** The script
-retries without it automatically (a warning appears in the log). A walk that
+carries on without it (a warning appears in the log). A walk that
 returns to its start may then show doubled walls where the ends meet. With a
 network connection the download works on its own; or download a tree by hand
 and pass `VOCAB_TREE=/path/to/tree.bin`.

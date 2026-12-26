@@ -58,11 +58,17 @@ six around the horizon and six angled up. These carry the stitch seam, so raw
   there is no lens distortion to solve for.
 - CPU feature extraction and matching. COLMAP's GPU path needs CUDA, which a
   Mac does not have.
-- **Matching.** Up to 500 images, every image is matched against every other
-  (exhaustive). Above that, each image is matched against the next three
-  frames' worth of images in time (sequential), with vocabulary-tree loop
-  detection once per frame so revisited places join up. COLMAP downloads the
-  vocabulary tree itself on first use.
+- **Matching uses a chosen pair list** (`scripts/make_pairs.py`). Each frame
+  is paired with frames 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48 and 64 steps
+  away in time, and only between views that point within 70° of each other.
+  Near frames give continuity; far frames give the camera movement needed to
+  work out depth. Matching only immediate neighbours was tried first and
+  placed just 50% of a test clip, in ten fragments. Matching everything
+  against everything is the most thorough but far too slow on a CPU
+  (`MATCHER=exhaustive` forces it for small jobs).
+- **Loop detection** runs as a second pass on scenes over 70 frames or with
+  several clips, so revisited places join up and clips connect. COLMAP
+  downloads the vocabulary tree it needs on first use.
 - **Incremental mapper with relaxed thresholds** (`init_min_tri_angle 4`,
   `tri_min_angle 0.75`, `abs_pose_min_num_inliers 15`, `min_num_matches 10`).
   Views cut from the same frame share one position, so many image pairs have
