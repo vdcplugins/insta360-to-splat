@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(./setup.sh:*)",
+      "Bash(./make-splat.sh:*)",
+      "Bash(./view-splat.sh:*)",
+      "Bash(bash scripts/run_sfm.sh:*)",
+      "Bash(bash scripts/run_train.sh:*)",
+      "Bash(uv run --quiet --script scripts/extract_sharp.py:*)",
+      "Bash(ls:*)",
+      "Bash(df:*)",
+      "Bash(tail:*)",
+      "Bash(grep:*)",
+      "Bash(ffprobe:*)"
+    ]
+  }
+}

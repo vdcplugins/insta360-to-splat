@@ -1,0 +1,9 @@
+# videos and results are large and personal; keep them out of git
+inbox/*
+!inbox/.gitkeep
+scenes/*
+!scenes/.gitkeep
+tools/
+.DS_Store
+__pycache__/
+.claude/settings.local.json

@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["numpy"]
+# ///
+"""
+Step 1 of 3: turn Insta360 360-degree video into sharp, seam-free still images.
+
+What it does, per video:
+  1. score   - measure the sharpness of EVERY frame (variance of the Laplacian
+               on a small grayscale copy).
+  2. select  - keep only the sharpest frame in each block of frames, so walking
+               blur is thrown away and the frame count stays manageable.
+  3. project - cut each kept frame into ordinary "flat" perspective views,
+               taken from ONE lens at a time. Nothing ever crosses the line
+               where the two lenses meet, so there is no stitching seam. No view
+               points straight down, so the person holding the stick is not in
+               the pictures.
+
+Input formats (detected automatically, override with --layout):
+  dual      one .insv holding two video streams, one per lens   (tested)
+  pair      two .insv files, ..._00_... and ..._10_..., one per lens
+  sbs       one .insv with both fisheye circles side by side
+  equirect  a stitched 2:1 panorama video (.mp4 exported from Insta360 Studio)
+
+Output: <out>/images/*.jpg, plus <out>/extract.json describing the run.
+"""
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+import numpy as np
+
+FFMPEG = os.environ.get("FFMPEG") or shutil.which("ffmpeg")
+FFPROBE = os.environ.get("FFPROBE") or shutil.which("ffprobe")
+
+# Views cut from a stitched panorama: 6 around the horizon + 6 angled up.
+# (yaw, pitch) in degrees. Nothing aims down.
+EQUIRECT_VIEWS = [
+    (0, 0), (60, 0), (120, 0), (180, 0), (-120, 0), (-60, 0),
+    (30, 50), (90, 50), (150, 50), (-150, 50), (-90, 50), (-30, 50),
+]
+
+
+def lens_views(hfov, low=True):
+    """View directions (yaw, pitch) cut from ONE fisheye lens.
+
+    A view centred M degrees off the lens axis reaches M + hfov/2 at its edge.
+    That is kept a few degrees inside the lens's ~96.5 degree usable radius so
+    there are no black corners. The lowest views stop well short of straight
+    down, which keeps the camera operator out of frame.
+    """
+    half = hfov / 2.0
+    m = 92.0 - half
+    h = min(50.0, m)
+    u = min(50.0, m)
+    du = round(0.70 * h, 1)
+    dl = round(0.50 * h, 1)
+    views = [
+        (0.0, 0.0), (h, 0.0), (-h, 0.0),   # horizon: centre / right / left
+        (0.0, u),                           # up
+        (du, du), (-du, du),                # upper diagonals
+    ]
+    if low:
+        views += [(dl, -18.0), (-dl, -18.0)]   # lower corners (floor, not the feet)
+    return views
+
+
+def die(msg):
+    print(f"\nERROR: {msg}\n", file=sys.stderr)
+    sys.exit(1)
+
+
+def probe(path):
+    """Return the video streams of a file as a list of dicts."""
+    out = subprocess.run(
+        [FFPROBE, "-v", "error", "-select_streams", "v",
+         "-show_entries", "stream=width,height,r_frame_rate,nb_frames",
+         "-of", "json", path],
+        capture_output=True, text=True)
+    if out.returncode != 0:
+        die(f"could not read {path}:\n{out.stderr.strip()}")
+    streams = json.loads(out.stdout).get("streams", [])
+    for s in streams:
+        num, _, den = s.get("r_frame_rate", "30/1").partition("/")
+        s["fps"] = float(num) / float(den or 1)
+    return streams
+
+
+def sibling_lens_file(path):
+    """Insta360 two-file recordings: VID_..._00_NNN.insv + VID_..._10_NNN.insv."""
+    d, name = os.path.split(path)
+    if "_00_" in name:
+        other = os.path.join(d, name.replace("_00_", "_10_", 1))
+        if os.path.exists(other):
+            return other
+    return None
+
+
+def detect_layout(path):
+    """Work out how the two lenses are stored. Returns (layout, [input files])."""
+    streams = probe(path)
+    if not streams:
+        die(f"{os.path.basename(path)} has no video in it.")
+    ext = os.path.splitext(path)[1].lower()
+    w, h = streams[0]["width"], streams[0]["height"]
+    if len(streams) >= 2:
+        return "dual", [path]
+    sib = sibling_lens_file(path)
+    if sib:
+        return "pair", [path, sib]
+    if abs(w - 2 * h) <= 16:
+        return ("sbs" if ext == ".insv" else "equirect"), [path]
+    if ext == ".insv":
+        die(f"{os.path.basename(path)} holds only one lens ({w}x{h}) and its "
+            f"partner file (the same name with _10_ instead of _00_) is not "
+            f"next to it. Copy both files from the camera.")
+    die(f"{os.path.basename(path)} is {w}x{h}, which looks like an ordinary "
+        f"flat video rather than 360 footage. This tool needs the .insv file "
+        f"straight off the camera, or a 2:1 360 export.")
+
+
+def laplacian_var(img):
+    """Sharpness score: variance of the 4-neighbour Laplacian."""
+    a = img.astype(np.float32)
+    lap = (a[:-2, 1:-1] + a[2:, 1:-1] + a[1:-1, :-2] + a[1:-1, 2:]
+           - 4.0 * a[1:-1, 1:-1])
+    return float(lap.var())
+
+
+def score_sharpness(path, start, dur, w=480):
+    """Sharpness of every frame of the first video stream.
+
+    Index i of the result is frame i of the clip (counted from --start).
+    """
+    cmd = [FFMPEG, "-v", "error"]
+    if start:
+        cmd += ["-ss", f"{start:.4f}"]
+    if dur:
+        cmd += ["-t", f"{dur:.4f}"]
+    cmd += ["-i", path, "-map", "0:v:0", "-vf", f"scale={w}:{w},format=gray",
+            "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    fsize = w * w
+    scores = []
+    while True:
+        buf = proc.stdout.read(fsize)
+        if len(buf) < fsize:
+            break
+        scores.append(laplacian_var(np.frombuffer(buf, np.uint8).reshape(w, w)))
+        if len(scores) % 1500 == 0:
+            print(f"    ... {len(scores)} frames scored", flush=True)
+    proc.wait()
+    return np.array(scores)
+
+
+def select_frames(scores, window, min_frac):
+    """Sharpest frame per `window` block; skip blocks that are blurry throughout."""
+    thresh = float(np.median(scores)) * min_frac
+    keep, dropped = [], 0
+    for s in range(0, len(scores), window):
+        seg = scores[s:s + window]
+        best = s + int(np.argmax(seg))
+        if scores[best] < thresh:
+            dropped += 1
+            continue
+        keep.append(best)
+    return keep, dropped
+
+
+def lens_sources(layout):
+    """Filtergraph pieces that yield one labelled stream per lens.
+
+    Returns (list of source labels, prefix filter chains or []).
+    `SEL` is replaced by the select filter later.
+    """
+    if layout == "dual":
+        return ["[0:v:0]", "[0:v:1]"], []
+    if layout == "pair":
+        return ["[0:v:0]", "[1:v:0]"], []
+    if layout == "sbs":
+        return ["[lensA]", "[lensB]"], [
+            "[0:v:0]split=2[sbsA][sbsB]",
+            "[sbsA]crop=iw/2:ih:0:0[lensA]",
+            "[sbsB]crop=iw/2:ih:iw/2:0[lensB]",
+        ]
+    return ["[0:v:0]"], []          # equirect: one source
+
+
+def extract_clip(inputs, layout, keep, fps, start, images_dir, prefix,
+                 ih_fov, hfov, size, quality, low=True, chunk=50):
+    """Reproject the kept frames of one clip into flat views.
+
+    ffmpeg's expression parser gives up above ~100 select terms, so the kept
+    list is handled 50 frames at a time. Each pass seeks straight to its own
+    part of the clip, so a long video is not decoded from the start every time.
+    """
+    if layout == "equirect":
+        views, proj = EQUIRECT_VIEWS, "v360=e:flat"
+    else:
+        views = lens_views(hfov, low)
+        proj = f"v360=fisheye:flat:ih_fov={ih_fov}:iv_fov={ih_fov}"
+    sources, prefix_chains = lens_sources(layout)
+    nv = len(views)
+    keep = sorted(keep)
+    done = 0
+    for c0 in range(0, len(keep), chunk):
+        grp = keep[c0:c0 + chunk]
+        k0 = grp[0]
+        # Seek to half a frame before the first wanted frame; it then becomes n=0.
+        seek = start + max(0.0, (k0 - 0.5) / fps)
+        span = (grp[-1] - k0 + 2) / fps
+        sel = "+".join(f"eq(n\\,{k - k0})" for k in grp)
+        parts, tail = list(prefix_chains), []
+        for li, src in enumerate(sources):
+            labels = "".join(f"[l{li}v{i}]" for i in range(nv))
+            parts.append(f"{src}select='{sel}',split={nv}{labels}")
+            for i, (yaw, pitch) in enumerate(views):
+                slot = li * nv + i
+                parts.append(
+                    f"[l{li}v{i}]{proj}:yaw={yaw}:pitch={pitch}:"
+                    f"h_fov={hfov}:v_fov={hfov}:w={size}:h={size}[o{slot}]")
+                tail += ["-map", f"[o{slot}]", "-fps_mode", "passthrough",
+                         "-q:v", str(quality),
+                         os.path.join(images_dir, f"_tmp_s{slot:02d}_%04d.jpg")]
+        cmd = [FFMPEG, "-y", "-v", "error"]
+        for path in inputs:
+            if seek > 0:
+                cmd += ["-ss", f"{seek:.4f}"]
+            cmd += ["-t", f"{span:.4f}", "-i", path]
+        cmd += ["-filter_complex", ";".join(parts)] + tail
+        subprocess.run(cmd, check=True)
+        nslots = len(sources) * nv
+        for slot in range(nslots):
+            tmps = sorted(glob.glob(os.path.join(images_dir, f"_tmp_s{slot:02d}_*.jpg")))
+            for li, src in enumerate(tmps):
+                os.replace(src, os.path.join(
+                    images_dir, f"{prefix}_f{c0 + li + 1:05d}_s{slot:02d}.jpg"))
+        done += len(grp)
+        print(f"    ... {done}/{len(keep)} frames cut into views", flush=True)
+    return len(sources) * nv
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("videos", nargs="+", help="one or more 360 videos of the SAME place")
+    ap.add_argument("--out", required=True, help="scene folder")
+    ap.add_argument("--rate", type=float, default=2.0,
+                    help="frames to keep per second of video (default 2)")
+    ap.add_argument("--max-frames", type=int, default=200,
+                    help="upper limit on kept frames across all videos; the "
+                         "rate is lowered automatically to stay under it")
+    ap.add_argument("--min-frames", type=int, default=40,
+                    help="for short videos: raise the rate until at least this "
+                         "many frames are kept (if the video has that many)")
+    ap.add_argument("--min-frac", type=float, default=0.35,
+                    help="skip a block whose sharpest frame is below this "
+                         "fraction of the clip's median sharpness")
+    ap.add_argument("--start", type=float, default=0.0, help="skip this many seconds")
+    ap.add_argument("--dur", type=float, default=0.0, help="use only this many seconds (0 = all)")
+    ap.add_argument("--layout", choices=["auto", "dual", "pair", "sbs", "equirect"],
+                    default="auto")
+    ap.add_argument("--hfov", type=float, default=85.0, help="field of view of each cut view")
+    ap.add_argument("--size", type=int, default=1200, help="pixel size of each square view")
+    ap.add_argument("--ih-fov", type=float, default=193.0, help="fisheye lens field of view")
+    ap.add_argument("--quality", type=int, default=2, help="JPEG quality, 2 (best) to 31")
+    ap.add_argument("--no-low-views", action="store_true",
+                    help="leave out the two downward-angled views per lens (use "
+                         "when the person holding the camera shows up in them)")
+    ap.add_argument("--score-only", action="store_true",
+                    help="report sharpness and frame counts, write no images")
+    args = ap.parse_args()
+
+    if not FFMPEG or not FFPROBE:
+        die("ffmpeg is not installed. Run ./setup.sh first.")
+
+    # Drop second-lens files and low-res previews if they were passed in too.
+    videos = []
+    for v in args.videos:
+        name = os.path.basename(v)
+        if name.upper().startswith("LRV_"):
+            print(f"[skip] {name} (low-resolution preview file)")
+            continue
+        if "_10_" in name and os.path.exists(os.path.join(
+                os.path.dirname(v), name.replace("_10_", "_00_", 1))):
+            continue
+        if not os.path.exists(v):
+            die(f"file not found: {v}")
+        videos.append(v)
+    if not videos:
+        die("no usable videos given.")
+    videos.sort(key=os.path.basename)
+
+    os.makedirs(args.out, exist_ok=True)
+    clips = []
+    for ci, v in enumerate(videos, start=1):
+        layout, inputs = (detect_layout(v) if args.layout == "auto"
+                          else (args.layout, [v] + ([sibling_lens_file(v)]
+                                                    if args.layout == "pair" else [])))
+        fps = probe(v)[0]["fps"]
+        print(f"[score] {os.path.basename(v)}  ({layout}, {fps:.2f} fps) ...", flush=True)
+        scores = score_sharpness(v, args.start, args.dur)
+        if len(scores) == 0:
+            die(f"no frames could be read from {os.path.basename(v)}.")
+        pct = np.percentile(scores, [5, 50, 95])
+        print(f"[score] {len(scores)} frames, {len(scores) / fps:.0f} s | sharpness "
+              f"p5={pct[0]:.0f} median={pct[1]:.0f} p95={pct[2]:.0f}")
+        clips.append({"video": v, "layout": layout, "inputs": inputs, "fps": fps,
+                      "scores": scores, "prefix": f"v{ci:02d}"})
+
+    # One frame per `window` source frames; widen the window to respect --max-frames.
+    def run_select(scale):
+        total = 0
+        for c in clips:
+            c["window"] = max(1, int(round(scale * c["fps"] / args.rate)))
+            c["keep"], c["dropped"] = select_frames(c["scores"], c["window"], args.min_frac)
+            total += len(c["keep"])
+        return total
+
+    scale = 1.0
+    total = run_select(scale)
+    while total > args.max_frames:
+        scale *= max(1.05, total / args.max_frames)
+        total = run_select(scale)
+    # Short video: sample more densely so there is enough to reconstruct from.
+    while total < args.min_frames and any(c["window"] > 1 for c in clips):
+        scale *= min(0.9, total / args.min_frames)
+        total = run_select(scale)
+    for c in clips:
+        print(f"[select] {os.path.basename(c['video'])}: keeping {len(c['keep'])} frames "
+              f"(1 per {c['window']} = every {c['window'] / c['fps']:.2f} s), "
+              f"{c['dropped']} blurry blocks skipped")
+    if scale > 1.0:
+        print(f"[select] rate lowered to stay under --max-frames {args.max_frames}")
+    elif scale < 1.0:
+        print(f"[select] short video: rate raised to reach about {args.min_frames} frames")
+
+    views_per_frame = (len(EQUIRECT_VIEWS) if clips[0]["layout"] == "equirect"
+                       else 2 * len(lens_views(args.hfov, not args.no_low_views)))
+    print(f"[select] total {total} frames -> about {total * views_per_frame} images")
+
+    summary = {
+        "frames": total, "views_per_frame": views_per_frame,
+        "hfov": args.hfov, "size": args.size,
+        "clips": [{"video": os.path.basename(c["video"]), "layout": c["layout"],
+                   "fps": c["fps"], "source_frames": len(c["scores"]),
+                   "window": c["window"], "kept": len(c["keep"]),
+                   "keep": c["keep"]} for c in clips],
+    }
+    if args.score_only:
+        print("[score-only] stopping here, no images written.")
+        return
+
+    images_dir = os.path.join(args.out, "images")
+    os.makedirs(images_dir, exist_ok=True)
+    for old in glob.glob(os.path.join(images_dir, "*.jpg")):
+        os.remove(old)
+    for c in clips:
+        print(f"[cut] {os.path.basename(c['video'])} ...", flush=True)
+        extract_clip(c["inputs"], c["layout"], c["keep"], c["fps"], args.start,
+                     images_dir, c["prefix"], args.ih_fov, args.hfov, args.size,
+                     args.quality, low=not args.no_low_views)
+    n = len(glob.glob(os.path.join(images_dir, "*.jpg")))
+    summary["images"] = n
+    with open(os.path.join(args.out, "extract.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    print(f"[done] {total} frames -> {n} images in {images_dir}")
+
+
+if __name__ == "__main__":
+    main()
