@@ -67,12 +67,21 @@ six around the horizon and six angled up. These carry the stitch seam, so raw
 - **With an NVIDIA card** (a CUDA build of COLMAP): every picture is matched
   against every other. On a 24-second indoor clip (752 pictures, RTX 4060)
   this placed 99% of pictures.
-- **On the CPU** (any Mac): each picture is matched against the next two
-  frames' views, then against the 40 pictures that look most similar anywhere
-  in the scene (COLMAP downloads the vocabulary tree it needs on first use).
-  On a hard test clip, fast and shaky with blank walls, this placed 62% in
-  50 minutes on a desktop; time-order matching alone placed 10-50%. A chosen
-  pair list by frame distance was tried and placed 11%; it has been removed.
+- **On the CPU** (any Mac), when the video carries gyroscope data and the
+  camera is in `scripts/lenses.json`: `scripts/gyro_pairs.py` reads how the
+  camera turned (`scripts/insv_imu.py`), works out which way every view
+  faced, and only compares views that could show the same thing: nearby
+  moments facing within 60 degrees, plus the 8 most alike-looking views from
+  the rest of the walk facing within 50 degrees. About 15 comparisons per
+  picture instead of hundreds, and no vocabulary tree, which crashes with
+  the faiss that Homebrew currently installs.
+- **On the CPU without gyroscope data** (other cameras, stitched exports):
+  each picture is matched against the next two frames' views, then against
+  the 40 pictures that look most similar anywhere in the scene (COLMAP's
+  vocabulary tree; this is the step that crashes with recent faiss, in
+  which case the run continues on time-order matches only). On a hard test
+  clip this placed 62% in 50 minutes on a desktop. A chosen pair list by
+  frame distance alone, with no gyroscope, placed 11% and was removed.
 - **Incremental mapper with relaxed thresholds** (`init_min_tri_angle 4`,
   `tri_min_angle 0.75`, `abs_pose_min_num_inliers 15`, `min_num_matches 10`).
   Views cut from the same frame share one position, so many image pairs have

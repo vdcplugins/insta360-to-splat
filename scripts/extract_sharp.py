@@ -554,6 +554,7 @@ def main():
         "hfov": args.hfov, "size": args.size, "lens_model": lens_name,
         "clips": [{"video": os.path.basename(c["video"]), "layout": c["layout"],
                    "fps": c["fps"], "source_frames": len(c["scores"]),
+                   "start": args.start, "prefix": c["prefix"],
                    "window": c["window"], "kept": len(c["keep"]),
                    "keep": c["keep"]} for c in clips],
     }

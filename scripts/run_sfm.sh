@@ -14,13 +14,16 @@
 #   - if the scene has masks/ (the camera holder), those pixels are skipped
 #   - with an NVIDIA card (CUDA build of COLMAP): every image is matched
 #     against every other, the most thorough option
-#   - on the CPU (a Mac): each image is matched against the next two frames'
-#     views, then against the images that LOOK most similar anywhere in the
-#     scene (vocabulary-tree search)
+#   - on the CPU (a Mac), when the video carries gyroscope data: the camera
+#     recorded which way every view faced, so only views that could show the
+#     same thing are compared (scripts/gyro_pairs.py)
+#   - on the CPU without gyroscope data: each image is matched against the
+#     next two frames' views, then against the images that LOOK most similar
+#     anywhere in the scene (vocabulary-tree search)
 #
 # Environment overrides:
 #   SPLAT_GPU=auto|1|0                    use the GPU for features and matching
-#   MATCHER=exhaustive|retrieval          matching strategy
+#   MATCHER=exhaustive|gyro|retrieval     matching strategy
 #   FEATURES=8192                         SIFT features per image
 #   SIMILAR=40                            similar images searched per image
 #   KEEP_FEATURES=1                       resume: reuse features already found
@@ -44,8 +47,8 @@ if [ "$GPU" = "auto" ]; then
   if "$COLMAP" -h 2>&1 | grep -qi "with CUDA"; then GPU=1; else GPU=0; fi
 fi
 if [ "$GPU" = 1 ]; then DEF_MATCHER=exhaustive; DEF_FEATURES=16384
-else DEF_MATCHER=retrieval; DEF_FEATURES=8192; fi
-[ "$N" -gt 2500 ] && DEF_MATCHER=retrieval
+else DEF_MATCHER=gyro; DEF_FEATURES=8192; fi
+[ "$N" -gt 2500 ] && DEF_MATCHER=gyro
 MATCHER="${MATCHER:-$DEF_MATCHER}"
 FEATURES="${FEATURES:-$DEF_FEATURES}"
 echo "COLMAP: $COLMAP"
@@ -118,8 +121,16 @@ fi
 quiet() { awk '/ERROR|WARN|Elapsed|terminating|Check failed/ { print; fflush(); next }
                /Processing image|Matching block|Indexing image|Processing block/ { n++; if (n % 5 == 0) { print "    ... " $0; fflush() } }'; }
 
+if [ "$MATCHER" = "gyro" ]; then
+  PAIRARG=""; [ "$USE_RIG" = 1 ] && PAIRARG="--rig"
+  run_py "$REPO/scripts/gyro_pairs.py" . $PAIRARG || MATCHER=retrieval
+fi
+
 stamp "matching images ($MATCHER)"
-if [ "$MATCHER" = "exhaustive" ]; then
+if [ "$MATCHER" = "gyro" ]; then
+  "$COLMAP" matches_importer --database_path database.db $FM_GPU \
+      --match_list_path pairs.txt --match_type pairs 2>&1 | quiet
+elif [ "$MATCHER" = "exhaustive" ]; then
   "$COLMAP" exhaustive_matcher --database_path database.db $FM_GPU 2>&1 | quiet
 else
   # Nearest in time: the rest of this frame's views and the next two frames.
